@@ -464,6 +464,13 @@ export function sanitizedCurl(request: PreparedRequest): string {
 const DEFAULT_BROWSER_UA =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
+export type FetchResult = {
+	text: string;
+	url: string;
+	status: number;
+	headers: Record<string, string>;
+};
+
 export class HttpClient {
 	cookies = new Map<string, string>();
 	private rule: Rule;
@@ -474,7 +481,7 @@ export class HttpClient {
 		this.timeout = timeout;
 	}
 
-	async fetch(request: PreparedRequest): Promise<[string, string]> {
+	async fetchDetailed(request: PreparedRequest): Promise<FetchResult> {
 		const current = { ...request, headers: { ...request.headers } };
 		for (let redirects = 0; redirects <= 5; redirects++) {
 			const headers = new Headers({
@@ -536,12 +543,27 @@ export class HttpClient {
 				continue;
 			}
 
-			if (!response.ok) {
-				throw new ProbeError(`HTTP ${response.status} for ${current.url}`);
-			}
-			return [await response.text(), response.url];
+			const responseHeaders: Record<string, string> = {};
+			response.headers.forEach((value, key) => {
+				responseHeaders[key.toLowerCase()] = value;
+			});
+
+			return {
+				text: await response.text(),
+				url: response.url || current.url,
+				status: response.status,
+				headers: responseHeaders,
+			};
 		}
 		throw new ProbeError(`too many redirects for ${request.url}`);
+	}
+
+	async fetch(request: PreparedRequest): Promise<[string, string]> {
+		const result = await this.fetchDetailed(request);
+		if (result.status < 200 || result.status >= 300) {
+			throw new ProbeError(`HTTP ${result.status} for ${result.url}`);
+		}
+		return [result.text, result.url];
 	}
 }
 
@@ -565,7 +587,7 @@ function fullLink(node: HtmlNode, base: string): string {
 	return raw ? normalizeUrl(base, raw) : "";
 }
 
-type Item = { name: string; source: string };
+type Item = { name: string; source: string; rawSource?: string };
 type Episode = { name: string; url: string };
 type Road = { name: string; episodes: Episode[] };
 
@@ -587,6 +609,10 @@ export function parseSearch(
 			throw new ProbeError(`API search response is not JSON: ${String(error)}`);
 		}
 		const config = rule.searchApiConfig;
+		const template =
+			typeof config.sourceTemplate === "string"
+				? config.sourceTemplate.trim()
+				: "";
 		jsonpathRead(doc, config.listPath).forEach((node, index) => {
 			const name = first(node, config.namePath);
 			const source = first(node, config.sourcePath);
@@ -600,10 +626,16 @@ export function parseSearch(
 					`search node ${index} lacks name or source and was skipped`,
 				);
 			} else {
-				items.push({
-					name: String(name).trim(),
-					source: String(source).trim(),
-				});
+				const rawSource = String(source).trim();
+				// Plain replacement so @source may follow a letter (e.g. /GV@source).
+				const finalSource = template
+					? template.replaceAll("@source", encodeURIComponent(rawSource))
+					: rawSource;
+				items.push(
+					template
+						? { name: String(name).trim(), source: finalSource, rawSource }
+						: { name: String(name).trim(), source: finalSource },
+				);
 			}
 		});
 	} else {
@@ -746,12 +778,14 @@ export function parseChapters(
 		return [roads, diagnostics];
 	}
 
-	const roadNodes = String(config.roadsPath ?? "").trim()
-		? jsonpathRead(doc, config.roadsPath)
-		: [doc];
+	const hasRoads = Boolean(String(config.roadsPath ?? "").trim());
+	const roadNodes = hasRoads ? jsonpathRead(doc, config.roadsPath) : [doc];
 
 	roadNodes.forEach((road, ri) => {
-		const name = config.roadNamePath ? first(road, config.roadNamePath) : null;
+		const name =
+			hasRoads && String(config.roadNamePath ?? "").trim()
+				? first(road, config.roadNamePath)
+				: null;
 		const episodes: Episode[] = [];
 		jsonpathRead(road, config.episodesPath).forEach((item, ei) => {
 			const title = first(item, config.episodeNamePath);
@@ -806,7 +840,116 @@ function mediaUrls(raw: string): string[] {
 	];
 }
 
+function getHeaderValue(
+	headers: Headers | Record<string, string>,
+	name: string,
+): string {
+	if (headers instanceof Headers) {
+		return headers.get(name) ?? "";
+	}
+	const lower = name.toLowerCase();
+	for (const [key, value] of Object.entries(headers)) {
+		if (key.toLowerCase() === lower) return String(value ?? "");
+	}
+	return "";
+}
+
+export function diagnoseResponse(
+	raw: string,
+	status: number,
+	headers: Headers | Record<string, string>,
+	context: { phase: "search" | "chapter" | "parse"; mode: string; rule: Rule },
+): string[] {
+	const hints: string[] = [];
+	const lowerRaw = raw.toLowerCase();
+	const cfMitigated = getHeaderValue(headers, "cf-mitigated");
+
+	if ([403, 429, 503].includes(status)) {
+		hints.push(
+			`HTTP ${status} detected on ${context.phase} phase: verify Referer, User-Agent, rate limits, or whether anti-crawler verification is required`,
+		);
+	}
+
+	const challengeSignals: string[] = [];
+	if (cfMitigated) challengeSignals.push(`cf-mitigated=${cfMitigated}`);
+	if (/just a moment|cf-browser-verification|challenges\.cloudflare\.com/i.test(raw)) {
+		challengeSignals.push("Cloudflare challenge");
+	}
+	if (/g-recaptcha|hcaptcha|cf-turnstile|turnstile/i.test(raw)) {
+		challengeSignals.push("captcha widget");
+	}
+	if (raw.includes("请输入验证码") || raw.includes("安全验证")) {
+		challengeSignals.push("verification prompt text");
+	}
+	if (challengeSignals.length) {
+		hints.push(
+			`anti-bot/challenge signals detected (${challengeSignals.join(", ")}): configure antiCrawlerConfig (XPath search) or verify whether a JSON API endpoint is usable without browser state`,
+		);
+	}
+
+	const ac = context.rule.antiCrawlerConfig;
+	if (ac?.enabled && typeof ac.captchaDetectValue === "string" && ac.captchaDetectValue.trim()) {
+		const detectValue = ac.captchaDetectValue.trim();
+		const detectType = Number(ac.captchaDetectType ?? 1);
+		let matched = false;
+		try {
+			if (detectType === 1) {
+				matched = evaluateXpath(parseHtml(raw), detectValue).length > 0;
+			} else if (detectType === 2) {
+				matched = raw.includes(detectValue);
+			} else if (detectType === 3) {
+				matched = new RegExp(detectValue, "i").test(raw);
+			}
+		} catch {}
+		if (matched) {
+			hints.push(
+				`rule antiCrawlerConfig matched (captchaDetectType=${detectType}); static probe cannot execute WebView captcha bypass — test inside Kazumi`,
+			);
+		}
+	}
+
+	if (context.mode === "xpath" && context.phase !== "parse") {
+		const hasSpaRoot =
+			/<div[^>]+id=["'](?:app|root|__next|__nuxt)["'][^>]*>\s*<\/div>/i.test(
+				raw,
+			) ||
+			lowerRaw.includes("__next_data__") ||
+			lowerRaw.includes("__nuxt__");
+		const looksTinyBundle =
+			raw.trim().length > 0 &&
+			raw.trim().length < 2000 &&
+			/<script[^>]+src=/i.test(raw) &&
+			!/<a\s+[^>]*href=/i.test(raw);
+		if (hasSpaRoot || looksTinyBundle) {
+			hints.push(
+				"HTML looks like a client-rendered SPA shell: inspect Network (Fetch/XHR) for a JSON API and consider searchMode=\"api\" (with searchApiConfig.sourceTemplate if the detail page is SSR HTML)",
+			);
+		}
+	}
+
+	if (
+		context.phase === "parse" &&
+		/\/proxy|\/api\/m3u8|m3u8\?|url=https?%3a|url=https?:/i.test(raw)
+	) {
+		hints.push(
+			"possible site-proxied M3U8/media URL detected: Kazumi 2.5.0 (API 10) improved site-proxy playback and M3U8 sniffing — confirm actual playback inside Kazumi",
+		);
+	}
+
+	return hints;
+}
+
 export async function probe(rule: Rule, args: Rule): Promise<Rule> {
+	const phase = String(args.phase ?? "all");
+	if (!["search", "chapter", "all"].includes(phase)) {
+		throw new ProbeError(
+			`invalid phase "${phase}"; expected search, chapter, or all`,
+		);
+	}
+	if (phase === "chapter" && !String(args.source ?? "").trim()) {
+		throw new ProbeError("--phase chapter requires --source <id-or-url>");
+	}
+
 	const errors = validateRule(rule);
 	const searchMode = ruleMode(rule, "search");
 	const chapterMode = ruleMode(rule, "chapter");
@@ -814,6 +957,7 @@ export async function probe(rule: Rule, args: Rule): Promise<Rule> {
 		ok: false,
 		rule: rule.name,
 		keyword: args.keyword,
+		phase,
 		searchMode,
 		chapterMode,
 		validationErrors: errors,
@@ -826,65 +970,127 @@ export async function probe(rule: Rule, args: Rule): Promise<Rule> {
 	if (errors.length) return report;
 
 	const client = new HttpClient(rule, args.timeout);
-	const searchRequest =
-		searchMode === "api"
-			? prepareApiRequest(rule.searchApiConfig.request, {
-					keyword: args.keyword,
-				})
-			: xpathSearchRequest(rule, args.keyword);
+	let selectedSource = String(args.source ?? "").trim();
 
-	const [searchRaw, searchUrl] = await client.fetch(searchRequest);
-	const [items, searchDiagnostics] = parseSearch(
-		searchRaw,
-		searchMode,
-		rule,
-		searchUrl,
-	);
+	if (phase === "search" || phase === "all") {
+		const searchRequest =
+			searchMode === "api"
+				? prepareApiRequest(rule.searchApiConfig.request, {
+						keyword: args.keyword,
+					})
+				: xpathSearchRequest(rule, args.keyword);
 
-	report.search = {
-		ok: !!items.length,
-		url: sanitizeUrl(searchUrl),
-		itemCount: items.length,
-		diagnostics: searchDiagnostics,
-		curl: sanitizedCurl(searchRequest),
-	};
+		const searchRes = await client.fetchDetailed(searchRequest);
+		const searchHints = diagnoseResponse(
+			searchRes.text,
+			searchRes.status,
+			searchRes.headers,
+			{ phase: "search", mode: searchMode, rule },
+		);
 
-	if (!items.length) {
-		report.suggestions.push("search parsing produced no valid items");
-		return report;
+		if (searchRes.status < 200 || searchRes.status >= 300) {
+			report.search = {
+				ok: false,
+				status: searchRes.status,
+				url: sanitizeUrl(searchRes.url),
+				itemCount: 0,
+				diagnostics: [`HTTP ${searchRes.status}`],
+				curl: sanitizedCurl(searchRequest),
+			};
+			report.suggestions.push(...searchHints);
+			return report;
+		}
+
+		const [items, searchDiagnostics] = parseSearch(
+			searchRes.text,
+			searchMode,
+			rule,
+			searchRes.url,
+		);
+
+		report.search = {
+			ok: !!items.length,
+			status: searchRes.status,
+			url: sanitizeUrl(searchRes.url),
+			itemCount: items.length,
+			diagnostics: searchDiagnostics,
+			curl: sanitizedCurl(searchRequest),
+		};
+
+		if (!items.length) {
+			report.suggestions.push("search parsing produced no valid items");
+			report.suggestions.push(...searchHints);
+			return report;
+		}
+
+		const item = items[Math.min(args.resultIndex, items.length - 1)];
+		selectedSource = item.source;
+		Object.assign(report.search, {
+			selectedTitle: item.name,
+			selectedSource: item.source,
+			...(item.rawSource !== undefined
+				? { selectedRawSource: item.rawSource }
+				: {}),
+		});
+
+		if (phase === "search") {
+			report.ok = true;
+			return report;
+		}
+	} else {
+		report.search = {
+			skipped: true,
+			selectedSource,
+		};
 	}
-
-	const item = items[Math.min(args.resultIndex, items.length - 1)];
-	Object.assign(report.search, {
-		selectedTitle: item.name,
-		selectedSource: item.source,
-	});
 
 	const chapterRequest =
 		chapterMode === "api"
 			? prepareApiRequest(rule.chapterApiConfig.request, {
-					source: item.source,
+					source: selectedSource,
 				})
 			: {
 					method: "GET",
-					url: normalizeUrl(rule.baseURL, item.source),
+					url: normalizeUrl(rule.baseURL, selectedSource),
 					headers: {},
 					bodyType: "none",
 					includeCookies: false,
 				};
 
-	const [chapterRaw, chapterUrl] = await client.fetch(chapterRequest);
+	const chapterRes = await client.fetchDetailed(chapterRequest);
+	const chapterHints = diagnoseResponse(
+		chapterRes.text,
+		chapterRes.status,
+		chapterRes.headers,
+		{ phase: "chapter", mode: chapterMode, rule },
+	);
+
+	if (chapterRes.status < 200 || chapterRes.status >= 300) {
+		report.playlist = {
+			ok: false,
+			status: chapterRes.status,
+			url: sanitizeUrl(chapterRes.url),
+			roadCount: 0,
+			roads: [],
+			diagnostics: [`HTTP ${chapterRes.status}`],
+			curl: sanitizedCurl(chapterRequest),
+		};
+		report.suggestions.push(...chapterHints);
+		return report;
+	}
+
 	const [roads, chapterDiagnostics] = parseChapters(
-		chapterRaw,
+		chapterRes.text,
 		chapterMode,
 		rule,
-		item.source,
+		selectedSource,
 		rule.baseURL,
 	);
 
 	report.playlist = {
 		ok: !!roads.length,
-		url: sanitizeUrl(chapterUrl),
+		status: chapterRes.status,
+		url: sanitizeUrl(chapterRes.url),
 		roadCount: roads.length,
 		roads: roads.map((road) => ({
 			name: road.name,
@@ -897,7 +1103,17 @@ export async function probe(rule: Rule, args: Rule): Promise<Rule> {
 		curl: sanitizedCurl(chapterRequest),
 	};
 
-	if (!roads.length) return report;
+	if (!roads.length) {
+		report.suggestions.push("chapter parsing produced no valid roads");
+		report.suggestions.push(...chapterHints);
+		return report;
+	}
+
+	if (args.skipParse) {
+		report.parse = { skipped: true };
+		report.ok = true;
+		return report;
+	}
 
 	const episodeRequest: PreparedRequest = {
 		method: "GET",
@@ -907,10 +1123,34 @@ export async function probe(rule: Rule, args: Rule): Promise<Rule> {
 		includeCookies: true,
 	};
 
-	const [episodeRaw, episodeUrl] = await client.fetch(episodeRequest);
-	const media = mediaUrls(episodeRaw);
-	const frames = evaluateXpath(parseHtml(episodeRaw), "//iframe").map((node) =>
-		fullLink(node, episodeUrl),
+	const episodeRes = await client.fetchDetailed(episodeRequest);
+	const parseHints = diagnoseResponse(
+		episodeRes.text,
+		episodeRes.status,
+		episodeRes.headers,
+		{ phase: "parse", mode: chapterMode, rule },
+	);
+
+	if (episodeRes.status < 200 || episodeRes.status >= 300) {
+		report.parse = {
+			ok: false,
+			status: episodeRes.status,
+			url: sanitizeUrl(episodeRes.url),
+			directMediaUrls: [],
+			iframeUrls: [],
+			iframeMediaUrls: [],
+			ruleUsesLegacyParser: !!rule.useLegacyParser,
+			suggestEnableLegacyParser: false,
+			curl: sanitizedCurl(episodeRequest),
+			note: "Static probing cannot prove Kazumi WebView playback compatibility.",
+		};
+		report.suggestions.push(...parseHints);
+		return report;
+	}
+
+	const media = mediaUrls(episodeRes.text);
+	const frames = evaluateXpath(parseHtml(episodeRes.text), "//iframe").map(
+		(node) => fullLink(node, episodeRes.url),
 	);
 	const iframeMedia: string[] = [];
 
@@ -944,11 +1184,13 @@ export async function probe(rule: Rule, args: Rule): Promise<Rule> {
 		report.suggestions.push(
 			"static probe found no media; verify the WebView resolver in Kazumi",
 		);
+		report.suggestions.push(...parseHints);
 	}
 
 	report.parse = {
 		ok: parseOk,
-		url: sanitizeUrl(episodeUrl),
+		status: episodeRes.status,
+		url: sanitizeUrl(episodeRes.url),
 		directMediaUrls: media.slice(0, args.maxMedia).map(sanitizeUrl),
 		iframeUrls: frames.slice(0, args.maxIframes).map(sanitizeUrl),
 		iframeMediaUrls: iframeMedia.slice(0, args.maxMedia).map(sanitizeUrl),
@@ -958,7 +1200,8 @@ export async function probe(rule: Rule, args: Rule): Promise<Rule> {
 		note: "Static probing cannot prove Kazumi WebView playback compatibility.",
 	};
 
-	report.ok = !!(report.search.ok && report.playlist.ok && report.parse.ok);
+	const searchOk = phase === "chapter" || !!report.search.ok;
+	report.ok = !!(searchOk && report.playlist.ok && report.parse.ok);
 	return report;
 }
 
@@ -969,7 +1212,12 @@ function option(argv: string[], name: string): string | undefined {
 
 export async function main(argv = process.argv.slice(2)): Promise<number> {
 	if (argv.includes("--help")) {
-		console.log("Probe a Kazumi XPath/API rule against live endpoints.");
+		console.log(
+			"Probe a Kazumi XPath/API rule against live endpoints with phased diagnostics.",
+		);
+		console.log(
+			"Usage: node kazumi_rule_probe.ts RULE [--keyword KW] [--phase search|chapter|all] [--source SRC] [--skip-parse] [--probe-iframe] [--result-index N] [--timeout S] [--report-output FILE] [--no-fail]",
+		);
 		return 0;
 	}
 	if (!argv.length) return 2;
@@ -977,6 +1225,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
 		const args: Rule = {
 			keyword:
 				option(argv, "--keyword") ?? option(argv, "-k") ?? "葬送的芙莉莲",
+			phase: option(argv, "--phase") ?? "all",
+			source: option(argv, "--source") ?? "",
+			skipParse: argv.includes("--skip-parse"),
 			timeout: Number(option(argv, "--timeout") ?? 15),
 			resultIndex: Number(option(argv, "--result-index") ?? 0),
 			maxChapters: Number(option(argv, "--max-chapters") ?? 5),

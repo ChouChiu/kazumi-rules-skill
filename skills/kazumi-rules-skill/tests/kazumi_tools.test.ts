@@ -6,18 +6,29 @@ import {
 } from "node:http";
 import { after, before, test } from "node:test";
 import {
+	buildBulkReport,
+	CURRENT_API_LEVEL,
 	decodePayload,
 	encodeRule,
+	findKazumiRuleLinkSegments,
 	normalizeRule,
+	parseBulkRules,
 	type Rule,
 	validateJsonPath,
 	validateRule,
 } from "../scripts/kazumi_rule_codec.ts";
 import {
+	buildApiRequestScaffold,
+	buildRuleScaffold,
+	parseCurlCommand,
+} from "../scripts/kazumi_curl_to_rule.ts";
+import {
+	diagnoseResponse,
 	HttpClient,
 	jsonpathRead,
 	normalizeUrl,
 	parseChapters,
+	parseSearch,
 	prepareApiRequest,
 	probe,
 	sanitizedCurl,
@@ -87,12 +98,14 @@ test("normalizeRule produces canonical structure", () => {
 		chapterResult: "//a",
 	};
 	const normalized = normalizeRule(minimal);
-	assert.equal(normalized.api, "1");
+	assert.equal(normalized.api, String(CURRENT_API_LEVEL));
+	assert.equal(normalized.api, "10");
 	assert.equal(normalized.type, "anime");
 	assert.equal(normalized.muliSources, true);
 	assert.equal(normalized.useWebview, true);
 	assert.equal(normalized.searchMode, "xpath");
 	assert.equal(normalized.chapterMode, "xpath");
+	assert.equal(typeof normalized.antiCrawlerConfig, "object");
 	assert.deepEqual(validateRule(normalized), []);
 });
 
@@ -275,6 +288,8 @@ const server = createServer(
 			);
 		} else if (req.method === "GET" && url.pathname === "/detail/1") {
 			send('<div class="road"><a href="/play/1">01</a></div>');
+		} else if (req.method === "GET" && url.pathname === "/GV42") {
+			send('<div class="road"><a href="/play/1">01</a></div>');
 		} else if (req.method === "GET" && url.pathname === "/api/search") {
 			send(
 				JSON.stringify({
@@ -411,4 +426,272 @@ test("HTTP handles POST, headers, redirects, cookies, JSON and form", async () =
 	assert.deepEqual(JSON.parse((await client.fetch(jsonRequest))[0]), {
 		received: { keyword: "Fixture" },
 	});
+});
+
+test("API 10 upper bound and non-empty name validation", () => {
+	const futureRule = { ...baseRule(), api: "11" };
+	assert(
+		validateRule(futureRule).some((error) =>
+			error.includes(`exceeds Kazumi 2.5.0 maximum (${CURRENT_API_LEVEL})`),
+		),
+	);
+	const unnamed = { ...baseRule(), name: "   " };
+	assert(
+		validateRule(unnamed).includes("name must be a non-empty string"),
+	);
+});
+
+test("sourceTemplate validation and normalization (API 9)", () => {
+	const missingVar = {
+		...baseRule(),
+		api: "9",
+		searchMode: "api",
+		searchApiConfig: {
+			...apiSearch("https://example.com/api/search"),
+			sourceTemplate: "/detail/fixed",
+		},
+	};
+	assert(
+		validateRule(missingVar).includes(
+			"searchApiConfig.sourceTemplate must contain @source",
+		),
+	);
+
+	const tooOld = {
+		...baseRule(),
+		api: "8",
+		searchMode: "api",
+		searchApiConfig: {
+			...apiSearch("https://example.com/api/search"),
+			sourceTemplate: "/GV@source",
+		},
+	};
+	assert(
+		validateRule(tooOld).includes(
+			"searchApiConfig.sourceTemplate requires api level 9 or newer",
+		),
+	);
+
+	for (const api of ["9", "10"]) {
+		const valid = {
+			...baseRule(),
+			api,
+			searchMode: "api",
+			searchApiConfig: {
+				...apiSearch("https://example.com/api/search"),
+				sourceTemplate: "/GV@source",
+			},
+		};
+		assert.deepEqual(validateRule(valid), []);
+	}
+
+	const normalizedTrimmed = normalizeRule({
+		...tooOld,
+		searchApiConfig: {
+			...tooOld.searchApiConfig,
+			sourceTemplate: "  /GV@source  ",
+		},
+	});
+	assert.equal(normalizedTrimmed.api, "10");
+	assert.equal(normalizedTrimmed.searchApiConfig.sourceTemplate, "/GV@source");
+	assert.deepEqual(validateRule(normalizedTrimmed), []);
+
+	const normalizedEmpty = normalizeRule({
+		...tooOld,
+		searchApiConfig: {
+			...tooOld.searchApiConfig,
+			sourceTemplate: "   ",
+		},
+	});
+	assert.equal("sourceTemplate" in normalizedEmpty.searchApiConfig, false);
+});
+
+test("bulk rule parsing, prose-wrapped links, and duplicate detection", () => {
+	const r1 = { ...baseRule(), name: "Alpha" };
+	const r2 = { ...baseRule(), name: "alpha" };
+	const mixedJson = JSON.stringify([r1, `kazumi://${encodeRule(r2)}`]);
+	const parsedJson = parseBulkRules(mixedJson);
+	assert.equal(parsedJson.parseFailures.length, 0);
+	assert.equal(parsedJson.rules.length, 2);
+	assert.deepEqual(parsedJson.duplicateNames, ["alpha"]);
+	const report = buildBulkReport(
+		parsedJson.rules,
+		parsedJson.parseFailures,
+		parsedJson.duplicateNames,
+	);
+	assert.equal(report.ok, true);
+	assert.equal(report.total, 2);
+	assert.equal(report.validCount, 2);
+
+	const prose = `Rule 1:\nkazumi://${encodeRule(r1)} some trailing note\nRule 2: kazumi://${encodeRule({ ...baseRule(), name: "Beta" })} end!`;
+	assert.equal(findKazumiRuleLinkSegments(prose).length, 2);
+	const parsedLinks = parseBulkRules(prose);
+	assert.equal(parsedLinks.parseFailures.length, 0);
+	assert.deepEqual(
+		parsedLinks.rules.map((r) => r.name),
+		["Alpha", "Beta"],
+	);
+});
+
+test("curl-to-rule parses GET/POST, strips noise, redacts secrets, and substitutes vars", () => {
+	const getCurl = `curl 'https://example.com/api/search?q=%E8%8A%99%E8%8E%89%E8%8E%B2&page=1' \\
+  -H 'sec-ch-ua: "Chromium";v="130"' \\
+  -H 'priority: u=1, i' \\
+  -H 'Cookie: sid=secret123' \\
+  -H 'Authorization: Bearer topsecret' \\
+  -H 'X-Custom: ok' \\
+  -H 'Referer: https://example.com/' \\
+  --compressed`;
+	const parsedGet = parseCurlCommand(getCurl);
+	const scaffoldGet = buildApiRequestScaffold(parsedGet, {
+		keyword: "芙莉莲",
+	});
+	assert.equal(scaffoldGet.request.method, "GET");
+	assert.equal(scaffoldGet.request.query.q, "@keyword");
+	assert.equal(scaffoldGet.request.query.page, "1");
+	assert.equal(scaffoldGet.request.headers["X-Custom"], "ok");
+	assert.equal(scaffoldGet.request.headers.Authorization, "<redacted>");
+	assert.equal("sec-ch-ua" in scaffoldGet.request.headers, false);
+	assert.equal("Cookie" in scaffoldGet.request.headers, false);
+	assert.equal(scaffoldGet.suggestedReferer, "https://example.com/");
+	assert(scaffoldGet.warnings.length >= 2);
+
+	const fullRule = buildRuleScaffold(scaffoldGet, {
+		phase: "search",
+		fullRule: true,
+		name: "CurlFixture",
+	});
+	assert.equal(fullRule.api, "10");
+	assert.equal(fullRule.searchMode, "api");
+	assert.deepEqual(validateRule(fullRule), []);
+
+	const postJson = `curl -X POST 'https://example.com/api/detail/42' -H 'Content-Type: application/json' --data-raw '{"id":"42","token":"abc"}'`;
+	const scaffoldPost = buildApiRequestScaffold(parseCurlCommand(postJson), {
+		source: "42",
+	});
+	assert.equal(scaffoldPost.request.method, "POST");
+	assert.equal(scaffoldPost.request.bodyType, "json");
+	assert.equal(scaffoldPost.request.url, "https://example.com/api/detail/@source");
+	assert.equal(scaffoldPost.request.body.id, "@source");
+	assert.equal(scaffoldPost.request.body.token, "<redacted>");
+
+	const getFlag = `curl -G 'https://example.com/search' --data-urlencode 'wd=test'`;
+	const parsedG = parseCurlCommand(getFlag);
+	assert.equal(parsedG.method, "GET");
+	assert.equal(parsedG.query.wd, "test");
+	assert.equal(parsedG.bodyType, "none");
+});
+
+test("probe supports sourceTemplate (including /GV@source) and phased probing", async () => {
+	const apiSearchItems = JSON.stringify({
+		data: [{ name: "GVItem", source: "42" }],
+	});
+	const [parsedItems] = parseSearch(
+		apiSearchItems,
+		"api",
+		{
+			searchApiConfig: {
+				listPath: "$.data[*]",
+				namePath: "$.name",
+				sourcePath: "$.source",
+				sourceTemplate: "/GV@source",
+			},
+		},
+		"https://example.com/",
+	);
+	assert.equal(parsedItems[0].source, "/GV42");
+	assert.equal(parsedItems[0].rawSource, "42");
+
+	const hybridRule: Rule = {
+		...baseRule(),
+		api: "10",
+		baseURL: `${base}/`,
+		searchMode: "api",
+		chapterMode: "xpath",
+		searchApiConfig: {
+			...apiSearch(`${base}/api/search?kind=id`),
+			sourceTemplate: "/detail/@source",
+		},
+	};
+	const searchOnly = await probe(hybridRule, {
+		keyword: "Fixture",
+		phase: "search",
+		timeout: 5,
+		resultIndex: 0,
+		maxChapters: 5,
+		maxMedia: 5,
+		maxIframes: 3,
+		probeIframe: false,
+	});
+	assert.equal(searchOnly.ok, true);
+	assert.equal(searchOnly.search.selectedRawSource, "1");
+	assert.equal(searchOnly.search.selectedSource, "/detail/1");
+	assert.deepEqual(searchOnly.playlist, {});
+
+	const chapterOnly = await probe(hybridRule, {
+		keyword: "Fixture",
+		phase: "chapter",
+		source: "/GV42",
+		timeout: 5,
+		resultIndex: 0,
+		maxChapters: 5,
+		maxMedia: 5,
+		maxIframes: 3,
+		probeIframe: false,
+	});
+	assert.equal(chapterOnly.ok, true);
+	assert.equal(chapterOnly.search.skipped, true);
+	assert.equal(chapterOnly.playlist.ok, true);
+	assert.equal(chapterOnly.parse.ok, true);
+});
+
+test("parseChapters ignores roadNamePath when roadsPath is empty", () => {
+	const rule = baseRule();
+	rule.chapterApiConfig = {
+		format: "nested",
+		roadsPath: "",
+		roadNamePath: "$.title",
+		episodesPath: "$.episodes[*]",
+		episodeNamePath: "$.name",
+		episodeUrlPath: "$.url",
+	};
+	const [roads] = parseChapters(
+		JSON.stringify({
+			title: "ShouldNotBeUsedAsRoadName",
+			episodes: [{ name: "01", url: "/play/1" }],
+		}),
+		"api",
+		rule,
+		"source",
+		rule.baseURL,
+	);
+	assert.equal(roads.length, 1);
+	assert.equal(roads[0].name, "播放线路1");
+});
+
+test("diagnoseResponse detects Cloudflare challenge and SPA empty shell", () => {
+	const cfHints = diagnoseResponse(
+		"<title>Just a moment...</title>",
+		403,
+		{ "cf-mitigated": "challenge" },
+		{ phase: "search", mode: "xpath", rule: baseRule() },
+	);
+	assert(cfHints.some((hint) => hint.includes("HTTP 403")));
+	assert(cfHints.some((hint) => hint.includes("Cloudflare")));
+
+	const spaHints = diagnoseResponse(
+		'<html><body><div id="app"></div><script src="/bundle.js"></script></body></html>',
+		200,
+		{},
+		{ phase: "search", mode: "xpath", rule: baseRule() },
+	);
+	assert(spaHints.some((hint) => hint.includes("SPA shell")));
+
+	const proxyHints = diagnoseResponse(
+		'const url = "/api/m3u8?url=https%3A%2F%2Fcdn.example%2Findex.m3u8";',
+		200,
+		{},
+		{ phase: "parse", mode: "api", rule: baseRule() },
+	);
+	assert(proxyHints.some((hint) => hint.includes("API 10")));
 });

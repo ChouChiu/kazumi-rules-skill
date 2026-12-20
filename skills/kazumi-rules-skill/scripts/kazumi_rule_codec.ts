@@ -9,6 +9,8 @@ export const SECRET_RE =
 	/authorization|cookie|token|secret|api[-_]?key|csrf|signature|password|passwd|auth/i;
 export const TEMPLATE_RE = /(?<![A-Za-z0-9_])@([A-Za-z_][A-Za-z0-9_]*)/g;
 
+export const CURRENT_API_LEVEL = 10;
+
 const COMMON_FIELDS = ["api", "type", "name", "version", "baseURL"];
 const SEARCH_XPATH_FIELDS = [
 	"searchURL",
@@ -103,13 +105,64 @@ export function decodePayload(input: string): Rule {
 	}
 }
 
+export function findKazumiRuleLinkSegments(
+	input: string,
+): Array<{ scheme: string; rawPayload: string }> {
+	const pattern = /kazumi:(?:\/\/)?/gi;
+	const matches = [...input.matchAll(pattern)];
+	const segments: Array<{ scheme: string; rawPayload: string }> = [];
+	for (let index = 0; index < matches.length; index++) {
+		const match = matches[index];
+		const start = (match.index ?? 0) + match[0].length;
+		const end =
+			index + 1 < matches.length
+				? (matches[index + 1].index ?? input.length)
+				: input.length;
+		segments.push({
+			scheme: match[0],
+			rawPayload: input.slice(start, end),
+		});
+	}
+	return segments;
+}
+
+function decodeRuleLinkSegment(scheme: string, rawPayload: string): Rule {
+	const prefix = rawPayload.match(/^[A-Za-z0-9+/_=%\-\s]+/)?.[0]?.trimEnd();
+	if (!prefix) {
+		throw new RuleCodecError("Missing payload in Kazumi rule link");
+	}
+	const candidates = [prefix];
+	const whitespaceMatches = [...prefix.matchAll(/\s+/g)];
+	for (let i = whitespaceMatches.length - 1; i >= 0; i--) {
+		const end = whitespaceMatches[i].index ?? 0;
+		const candidate = prefix.slice(0, end).trimEnd();
+		if (candidate && candidate !== candidates.at(-1)) {
+			candidates.push(candidate);
+		}
+	}
+	let firstError: unknown;
+	for (const candidate of candidates) {
+		try {
+			return decodePayload(`${scheme}${candidate}`);
+		} catch (error) {
+			firstError ??= error;
+		}
+	}
+	throw firstError instanceof Error
+		? firstError
+		: new RuleCodecError("Invalid Kazumi rule link");
+}
+
+function readInputText(source: string): string {
+	return source === "-"
+		? readFileSync(0, "utf8")
+		: existsSync(source)
+			? readFileSync(source, "utf8")
+			: source;
+}
+
 export function loadRule(source: string): Rule {
-	const text =
-		source === "-"
-			? readFileSync(0, "utf8")
-			: existsSync(source)
-				? readFileSync(source, "utf8")
-				: source;
+	const text = readInputText(source);
 	const trimmed = text.trim();
 	if (!trimmed) {
 		throw new RuleCodecError("Empty input");
@@ -123,6 +176,91 @@ export function loadRule(source: string): Rule {
 		}
 	}
 	return decodePayload(trimmed);
+}
+
+export function parseBulkRules(input: string): {
+	rules: Rule[];
+	parseFailures: string[];
+	duplicateNames: string[];
+} {
+	const trimmed = input.trim();
+	if (!trimmed) {
+		return {
+			rules: [],
+			parseFailures: ["Empty input"],
+			duplicateNames: [],
+		};
+	}
+
+	const rules: Rule[] = [];
+	const parseFailures: string[] = [];
+
+	let parsedAsJson = false;
+	let jsonValue: unknown;
+	if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+		try {
+			jsonValue = JSON.parse(trimmed);
+			parsedAsJson = true;
+		} catch (error) {
+			parseFailures.push(`JSON parse failed: ${String(error)}`);
+			return { rules, parseFailures, duplicateNames: [] };
+		}
+	}
+
+	if (parsedAsJson) {
+		const entries = Array.isArray(jsonValue) ? jsonValue : [jsonValue];
+		entries.forEach((entry, index) => {
+			try {
+				if (typeof entry === "string") {
+					rules.push(decodePayload(entry));
+				} else {
+					rules.push(requireRuleObject(entry));
+				}
+			} catch (error) {
+				parseFailures.push(
+					`item ${index + 1}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		});
+	} else {
+		const segments = findKazumiRuleLinkSegments(trimmed);
+		if (segments.length > 0) {
+			segments.forEach((segment, index) => {
+				try {
+					rules.push(decodeRuleLinkSegment(segment.scheme, segment.rawPayload));
+				} catch (error) {
+					parseFailures.push(
+						`item ${index + 1}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			});
+		} else {
+			try {
+				rules.push(decodePayload(trimmed));
+			} catch (error) {
+				parseFailures.push(
+					`item 1: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}
+	}
+
+	const seen = new Set<string>();
+	const duplicateKeys = new Set<string>();
+	const duplicateNames: string[] = [];
+	for (const rule of rules) {
+		const name = typeof rule.name === "string" ? rule.name.trim() : "";
+		if (!name) continue;
+		const key = name.toLowerCase();
+		if (seen.has(key) && !duplicateKeys.has(key)) {
+			duplicateKeys.add(key);
+			duplicateNames.push(name);
+		} else {
+			seen.add(key);
+		}
+	}
+
+	return { rules, parseFailures, duplicateNames };
 }
 
 export function ruleMode(rule: Rule, phase: "search" | "chapter"): string {
@@ -300,6 +438,23 @@ function validateApiSearch(rule: Rule, errors: string[]): void {
 		const error = validateJsonPath(config[field]);
 		if (error) errors.push(`searchApiConfig.${field}: ${error}`);
 	}
+	if (config.sourceTemplate !== undefined) {
+		if (typeof config.sourceTemplate !== "string") {
+			errors.push("searchApiConfig.sourceTemplate must be a string");
+		} else {
+			const template = config.sourceTemplate.trim();
+			if (template) {
+				if (!template.includes("@source")) {
+					errors.push("searchApiConfig.sourceTemplate must contain @source");
+				}
+				if (!/^\d+$/.test(String(rule.api)) || Number(rule.api) < 9) {
+					errors.push(
+						"searchApiConfig.sourceTemplate requires api level 9 or newer",
+					);
+				}
+			}
+		}
+	}
 }
 
 function validateApiChapters(rule: Rule, errors: string[]): void {
@@ -408,7 +563,7 @@ export function normalizeRule(rawRule: Rule): Rule {
 	const isApi = searchMode === "api" || chapterMode === "api";
 
 	const normalized: Rule = {
-		api: String(rawRule.api ?? (isApi ? "8" : "1")),
+		api: String(CURRENT_API_LEVEL),
 		type: String(rawRule.type ?? "anime"),
 		name: String(rawRule.name ?? ""),
 		version: String(rawRule.version ?? "1.0"),
@@ -432,18 +587,32 @@ export function normalizeRule(rawRule: Rule): Rule {
 	};
 
 	if (searchMode === "api" || rawRule.searchApiConfig) {
-		normalized.searchApiConfig = rawRule.searchApiConfig ?? {
-			request: {
-				method: "GET",
-				url: "",
-				headers: {},
-				query: { q: "@keyword" },
-				bodyType: "none",
-			},
-			listPath: "$.data[*]",
-			namePath: "$.name",
-			sourcePath: "$.id",
-		};
+		const rawSearchApi =
+			rawRule.searchApiConfig &&
+			typeof rawRule.searchApiConfig === "object" &&
+			!Array.isArray(rawRule.searchApiConfig)
+				? { ...rawRule.searchApiConfig }
+				: {
+						request: {
+							method: "GET",
+							url: "",
+							headers: {},
+							query: { q: "@keyword" },
+							bodyType: "none",
+						},
+						listPath: "$.data[*]",
+						namePath: "$.name",
+						sourcePath: "$.id",
+					};
+		if ("sourceTemplate" in rawSearchApi) {
+			const trimmed =
+				typeof rawSearchApi.sourceTemplate === "string"
+					? rawSearchApi.sourceTemplate.trim()
+					: "";
+			if (trimmed) rawSearchApi.sourceTemplate = trimmed;
+			else delete rawSearchApi.sourceTemplate;
+		}
+		normalized.searchApiConfig = rawSearchApi;
 	}
 
 	if (chapterMode === "api" || rawRule.chapterApiConfig) {
@@ -464,22 +633,20 @@ export function normalizeRule(rawRule: Rule): Rule {
 		};
 	}
 
-	if (rawRule.antiCrawlerConfig || !isApi) {
-		normalized.antiCrawlerConfig = {
-			enabled: Boolean(rawRule.antiCrawlerConfig?.enabled ?? false),
-			captchaType: Number(rawRule.antiCrawlerConfig?.captchaType ?? 1),
-			captchaImage: String(rawRule.antiCrawlerConfig?.captchaImage ?? ""),
-			captchaInput: String(rawRule.antiCrawlerConfig?.captchaInput ?? ""),
-			captchaButton: String(rawRule.antiCrawlerConfig?.captchaButton ?? ""),
-			captchaDetectType: Number(
-				rawRule.antiCrawlerConfig?.captchaDetectType ?? 1,
-			),
-			captchaDetectValue: String(
-				rawRule.antiCrawlerConfig?.captchaDetectValue ?? "",
-			),
-			captchaScript: String(rawRule.antiCrawlerConfig?.captchaScript ?? ""),
-		};
-	}
+	normalized.antiCrawlerConfig = {
+		enabled: Boolean(rawRule.antiCrawlerConfig?.enabled ?? false),
+		captchaType: Number(rawRule.antiCrawlerConfig?.captchaType ?? 1),
+		captchaImage: String(rawRule.antiCrawlerConfig?.captchaImage ?? ""),
+		captchaInput: String(rawRule.antiCrawlerConfig?.captchaInput ?? ""),
+		captchaButton: String(rawRule.antiCrawlerConfig?.captchaButton ?? ""),
+		captchaDetectType: Number(
+			rawRule.antiCrawlerConfig?.captchaDetectType ?? 1,
+		),
+		captchaDetectValue: String(
+			rawRule.antiCrawlerConfig?.captchaDetectValue ?? "",
+		),
+		captchaScript: String(rawRule.antiCrawlerConfig?.captchaScript ?? ""),
+	};
 
 	return normalized;
 }
@@ -489,6 +656,19 @@ export function validateRule(rule: Rule): string[] {
 	const missing = COMMON_FIELDS.filter((field) => !(field in rule));
 	if (missing.length) {
 		errors.push(`missing required fields: ${missing.join(", ")}`);
+	}
+	if ("name" in rule && (typeof rule.name !== "string" || !rule.name.trim())) {
+		errors.push("name must be a non-empty string");
+	}
+	if ("api" in rule) {
+		const apiRaw = String(rule.api);
+		if (!/^\d+$/.test(apiRaw) || Number(apiRaw) < 1) {
+			errors.push("api must be a positive integer string");
+		} else if (Number(apiRaw) > CURRENT_API_LEVEL) {
+			errors.push(
+				`api level ${apiRaw} exceeds Kazumi 2.5.0 maximum (${CURRENT_API_LEVEL})`,
+			);
+		}
 	}
 	if (String(rule.type ?? "anime") !== "anime") {
 		errors.push('type should be "anime"');
@@ -555,9 +735,29 @@ export function buildReport(rule: Rule): Rule {
 	};
 }
 
+export function buildBulkReport(
+	rules: Rule[],
+	parseFailures: string[] = [],
+	duplicateNames: string[] = [],
+): Rule {
+	const items = rules.map((rule) => buildReport(rule));
+	const validCount = items.filter((item) => item.ok).length;
+	const invalidCount = items.length - validCount;
+	return {
+		ok: parseFailures.length === 0 && invalidCount === 0,
+		mode: "bulk",
+		total: items.length,
+		validCount,
+		invalidCount,
+		duplicateNames,
+		parseFailures,
+		items,
+	};
+}
+
 function usage(): never {
 	console.error(
-		"Usage: node kazumi_rule_codec.ts INPUT [--output FILE] [--link-output FILE] [--normalize] [--compact] [--report] [--quiet]",
+		"Usage: node kazumi_rule_codec.ts INPUT [--bulk] [--output FILE] [--link-output FILE] [--normalize] [--compact] [--report] [--quiet]",
 	);
 	process.exit(2);
 }
@@ -566,7 +766,10 @@ export function main(argv = process.argv.slice(2)): number {
 	if (!argv.length || argv.includes("--help")) {
 		if (argv.includes("--help")) {
 			console.log(
-				"Validate, normalize, and encode a single Kazumi XPath/API rule object.",
+				"Validate, normalize (API 10), and encode single or bulk Kazumi XPath/API rules.",
+			);
+			console.log(
+				"Usage: node kazumi_rule_codec.ts INPUT [--bulk] [--output FILE] [--link-output FILE] [--normalize] [--compact] [--report] [--quiet]",
 			);
 			return 0;
 		}
@@ -578,7 +781,58 @@ export function main(argv = process.argv.slice(2)): number {
 		return index >= 0 ? argv[index + 1] : undefined;
 	};
 	try {
-		let rule = loadRule(input);
+		const rawText = readInputText(input);
+		const trimmed = rawText.trim();
+		const isBulk =
+			argv.includes("--bulk") ||
+			trimmed.startsWith("[") ||
+			findKazumiRuleLinkSegments(trimmed).length >= 2;
+
+		if (isBulk) {
+			const parsed = parseBulkRules(rawText);
+			const rules = argv.includes("--normalize")
+				? parsed.rules.map(normalizeRule)
+				: parsed.rules;
+			const report = buildBulkReport(
+				rules,
+				parsed.parseFailures,
+				parsed.duplicateNames,
+			);
+			const text = argv.includes("--compact")
+				? JSON.stringify(rules)
+				: JSON.stringify(rules, null, 2);
+			const output = option("--output") ?? option("-o");
+			if (output) writeFileSync(output, `${text}\n`, "utf8");
+			const linkOutput = option("--link-output");
+			if (linkOutput) {
+				const links = report.items
+					.map((item: Rule) => item.importLink)
+					.join("\n");
+				writeFileSync(linkOutput, links ? `${links}\n` : "", "utf8");
+			}
+			for (const failure of report.parseFailures) {
+				console.error(`PARSE ERROR: ${failure}`);
+			}
+			report.items.forEach((item: Rule, index: number) => {
+				for (const error of item.errors) {
+					console.error(
+						`ERROR [${item.name || `#${index + 1}`}]: ${error}`,
+					);
+				}
+			});
+			if (!argv.includes("--quiet")) {
+				console.log(
+					argv.includes("--report")
+						? JSON.stringify(report, null, 2)
+						: `Normalized rules JSON (${rules.length}):\n${text}\n\nImport links:\n${report.items
+								.map((item: Rule) => item.importLink)
+								.join("\n")}`,
+				);
+			}
+			return report.ok ? 0 : 1;
+		}
+
+		let rule = loadRule(rawText);
 		if (argv.includes("--normalize")) {
 			rule = normalizeRule(rule);
 		}

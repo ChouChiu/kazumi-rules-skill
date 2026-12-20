@@ -1,23 +1,27 @@
 # Kazumi XPath 规则开发
 
-## 字段定义
+## 版本兼容说明
 
-当 `searchMode` 或 `chapterMode` 为 `xpath` 时，使用以下字段：
+- 纯 XPath 规则兼容 **API 1–10**。
+- 新编写规则推荐使用 `"api": "10"`（与 Kazumi 2.5.0 对齐，也是 `kazumi_rule_codec.ts --normalize` 的默认目标版本）；若需分发给旧版客户端，可保持原有合法的 `"1"`–`"7"`（但不要超过 `10`）。
+- 启用 `searchMode: "xpath"` 时 `searchURL`、`searchList`、`searchName`、`searchResult` 必填；启用 `chapterMode: "xpath"` 时 `chapterRoads`、`chapterResult` 必填。
+
+## 字段定义
 
 | 字段 | 说明 | 示例 |
 |---|---|---|
-| `searchURL` | 搜索请求地址模板，包含 `@keyword` 占位符 | `https://example.com/search.php?wd=@keyword` |
+| `searchURL` | 搜索请求地址模板，必须含 `@keyword` | `https://example.com/search.php?wd=@keyword` |
 | `searchList` | 选中每一个搜索结果条目节点 | `//ul[@class='search-list']//li` |
 | `searchName` | 相对于单个搜索条目，提取作品名称 | `//h4/a` |
-| `searchResult` | 相对于单个搜索条目，提取进入详情页或播放页的链接 | `//h4/a` 或 `//p/a[@class='detail']` |
+| `searchResult` | 相对于单个搜索条目，提取详情/播放页链接 | `//h4/a` 或 `//p/a[@class='detail']` |
 | `chapterRoads` | 选中目标页面中的每一个播放线路容器 | `//div[@class='play-source']//div[@class='road']` |
-| `chapterResult` | 相对于单个线路容器，提取该线路下所有剧集的链接节点 | `//ul/li/a` |
+| `chapterResult` | 相对于单个线路容器，提取该线路下所有剧集链接 | `//ul/li/a` |
 
 ---
 
 ## 语法支持子集
 
-Kazumi 内部使用轻量级 XPath 解析器，与标准浏览器 `document.evaluate` 存在语法差异。
+Kazumi 内部使用轻量级 XPath 解析器，与浏览器 `document.evaluate` 有明显差异。
 
 ### 支持的语法
 
@@ -35,40 +39,27 @@ Kazumi 内部使用轻量级 XPath 解析器，与标准浏览器 `document.eval
 
 ### 禁止使用的语法
 
-- **禁用 XPath 函数**：`contains()`、`starts-with()`、`normalize-space()`、`substring()`、`string()`、`last()`、`text()` 等。
+- **禁用函数**：`contains()`、`starts-with()`、`normalize-space()`、`substring()`、`string()`、`last()`、`text()`。
 - **禁用逻辑运算符**：`and`、`or`。
-- **禁用轴与联合**：`|`（联合选择）、`::`（轴选择器如 `ancestor::`、`following-sibling::`）。
+- **禁用轴与联合**：`|`、`::`（如 `ancestor::`、`following-sibling::`）。
 - **禁用父级回溯**：`../`。
 
 > [!TIP]
-> 常见替换方案：
-> - 包含文本/类名：`contains(@class, 'box')` ➔ `[@class*='box']`
-> - 前缀匹配：`starts-with(@href, '/play')` ➔ `[@href^='/play']`
+> 常见替换：`contains(@class, 'box')` → `[@class*='box']`；`starts-with(@href, '/play')` → `[@href^='/play']`。
 
 ---
 
 ## DOM 路径提取方法
 
-1. **确定条目节点 (`searchList`)**：
-   - 找到搜索列表容器，展开查看重复的条目元素（如多个 `<li>` 或 `<div>`）。
-   - 选择器必须定位到**具体的每个条目**，例如 `//ul[@id='list']//li`，而不是仅定位到 `<ul>`。
-2. **提取条目内相对路径 (`searchName`, `searchResult`)**：
-   - 必须以单个条目为起点，删除公共路径前缀。
-   - 若作品标题本身即为可点击的详情链接，`searchResult` 可与 `searchName` 指向同一元素。
-3. **确定进入的页面类型**：
-   - 若 `searchResult` 指向番剧详情页，`chapterRoads` 与 `chapterResult` 需根据详情页 HTML 编写。
-   - 若 `searchResult` 直接指向播放页，选集选择器需根据播放页 HTML 编写。
-4. **定位播放线路 (`chapterRoads`)**：
-   - 定位到包含一组剧集的独立线路容器。有几条线路，该选择器应命中几个节点。
-5. **提取剧集链接 (`chapterResult`)**：
-   - 定位到该线路下的所有剧集链接。
-   - 必须移除具体集数的数字索引限制（例如将 `//li[12]/a` 改为 `//li/a`）。
+1. **定位重复条目 (`searchList`)**：命中每个具体条目（如 `//ul[@id='list']//li`），而非外层 `<ul>`。
+2. **提取条目内相对路径 (`searchName`, `searchResult`)**：以单个条目为起点，去掉公共前缀；标题本身为链接时两者可相同。
+3. **确认目标页面**：若 `searchResult` 进入详情页则在详情页写选集规则；若直接进播放页则在播放页写选集规则。
+4. **定位线路 (`chapterRoads`)**：有几条播放线路就应命中几个独立容器。
+5. **提取剧集 (`chapterResult`)**：去除具体集数下标（把 `//li[12]/a` 改为 `//li/a`）。
 
 ---
 
 ## 浏览器控制台相对路径验证脚本
-
-在 Chrome DevTools Console 中运行以下代码，模拟验证相对选择器：
 
 ```javascript
 (() => {
@@ -109,20 +100,15 @@ Kazumi 内部使用轻量级 XPath 解析器，与标准浏览器 `document.eval
 
 ## POST 表单搜索
 
-当网站使用 POST 方式提交搜索关键词时：
-
 1. 设置 `"usePost": true`。
-2. 在 `searchURL` 中将表单字段作为 Query 参数书写：
-   ```text
-   https://example.com/search.php?searchword=@keyword&submit=
-   ```
-3. Kazumi 发送请求时会自动剥离 URL 中的 Query，转为 `application/x-www-form-urlencoded` 表单请求体发送。
+2. 在 `searchURL` 中把表单字段写成 Query 参数：`https://example.com/search.php?searchword=@keyword&submit=`。
+3. Kazumi 会剥离 Query 并以 `application/x-www-form-urlencoded` 表单发送。
 
 ---
 
 ## 反反爬虫配置 (`antiCrawlerConfig`)
 
-仅在 XPath 搜索阶段被拦截时生效：
+仅在 **XPath 搜索阶段**返回验证页时触发：WebView 加载搜索页完成验证并保存 Cookie，随后重试 XPath 搜索。
 
 ```json
 "antiCrawlerConfig": {
@@ -138,22 +124,24 @@ Kazumi 内部使用轻量级 XPath 解析器，与标准浏览器 `document.eval
 ```
 
 - **`captchaType`（验证方式）**：
-  - `1`：图片验证码（弹窗展示图片并由用户输入）
-  - `2`：自动点击（自动触发指定按钮完成人机验证）
-  - `3`：自定义 JavaScript 脚本（执行 `captchaScript` 完成验证）
-- **`captchaDetectType`（拦截检测方式）**：
-  - `1`：XPath 检测（页面存在指定节点时触发）
-  - `2`：文本匹配（页面包含指定字符串时触发）
-  - `3`：正则表达式匹配
-- **`captchaDetectValue`**：对应的检测表达式、特征文本或正则表达式。
+  - `1`：图片验证码（Canvas 抓取图片交由用户输入后点击 `captchaButton` 提交）
+  - `2`：自动点击按钮（检测到 `captchaButton` 后自动点击，适合简易人机确认）
+  - `3`：自定义 JS 脚本（执行 `captchaScript`，无需填写按钮/图片选择器）
+- **`captchaDetectType`（检测方式）**：
+  - `1`：XPath 检测（存在指定节点时触发）
+  - `2`：文本匹配（HTML 包含指定字符串时触发）
+  - `3`：正则匹配（正则命中时触发）
+
+> [!NOTE]
+> `kazumi_rule_probe.ts` 无法执行 WebView 验证绕过，但会在检测到验证特征或规则 `antiCrawlerConfig` 命中时在 `suggestions` 中明确提示，此时请直接在 Kazumi 2.5.0 客户端内验证。
 
 ---
 
-## 完整 XPath 规则骨架
+## 完整 XPath 规则骨架（Kazumi 2.5.0 / API 10）
 
 ```json
 {
-  "api": "1",
+  "api": "10",
   "type": "anime",
   "name": "示例站点",
   "version": "1.0",
